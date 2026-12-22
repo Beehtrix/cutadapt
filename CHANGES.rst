@@ -6,6 +6,9 @@ development version
 -------------------
 
 * Dropped support for Python 3.10.
+* :issue:`783`: When running on multiple cores, reads longer than the reader
+  chunk buffer no longer cause an ``OverflowError``; the buffer size now
+  grows automatically when a record does not fit.
 
 v5.2 (2025-10-23)
 -----------------

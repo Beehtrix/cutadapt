@@ -27,6 +27,9 @@ from cutadapt.utils import Progress
 
 logger = logging.getLogger()
 
+# Upper limit for the reader buffer when a record is larger than the initial chunk size
+_MAX_READER_BUFFER_SIZE = 1024**3
+
 mpctx = multiprocessing.get_context()
 
 # See https://github.com/python/typeshed/issues/9860
@@ -115,13 +118,72 @@ class ReaderProcess(mpctx_Process):
                 connection.send((e, traceback.format_exc()))
 
     def _read_chunks(self, *files) -> Iterator[tuple[memoryview, ...]]:
-        if len(files) == 1:
-            for chunk in dnaio.read_chunks(files[0], self.buffer_size):
-                yield (chunk,)
-        elif len(files) == 2:
-            yield from dnaio.read_paired_chunks(files[0], files[1], self.buffer_size)
-        else:
+        if len(files) not in (1, 2):
             raise NotImplementedError
+
+        # A record can be longer than the configured buffer size (for example
+        # nanopore reads that are several megabases long). dnaio raises
+        # OverflowError when that happens. Retry from the last complete record
+        # with a larger buffer instead of failing the run.
+        buffer_size = self.buffer_size
+        if not all(f.seekable() for f in files):
+            # Non-seekable input (for example stdin) cannot be rewound
+            if len(files) == 1:
+                for chunk in dnaio.read_chunks(files[0], buffer_size):
+                    yield (chunk,)
+            else:
+                yield from dnaio.read_paired_chunks(files[0], files[1], buffer_size)
+            return
+        for f in files:
+            position = f.tell()
+            magic = f.read(4)
+            f.seek(position)
+            if magic == b"BAM\x01":
+                # Rewinding BAM chunks requires the header length, so keep the
+                # old behavior for BAM input.
+                if len(files) == 1:
+                    for chunk in dnaio.read_chunks(files[0], buffer_size):
+                        yield (chunk,)
+                else:
+                    yield from dnaio.read_paired_chunks(files[0], files[1], buffer_size)
+                return
+        offsets = [0] * len(files)
+        while True:
+            try:
+                if len(files) == 1:
+                    for chunk in dnaio.read_chunks(files[0], buffer_size):
+                        offsets[0] += len(chunk)
+                        yield (chunk,)
+                else:
+                    for chunks in dnaio.read_paired_chunks(
+                        files[0], files[1], buffer_size
+                    ):
+                        for i, chunk in enumerate(chunks):
+                            offsets[i] += len(chunk)
+                        yield chunks
+                return
+            except (OverflowError, ValueError, dnaio.FileFormatError) as e:
+                # dnaio reports a full buffer differently for single-end and
+                # paired-end input, and paired-end input can also raise a
+                # misleading "Premature end" error when the buffer is too small.
+                if isinstance(e, dnaio.FileFormatError):
+                    if not str(e).endswith("Premature end of paired-end input."):
+                        raise
+                    if not all(
+                        f.tell() - offset >= buffer_size
+                        for f, offset in zip(files, offsets)
+                    ):
+                        # The files really ended, not the buffer
+                        raise
+                elif isinstance(e, ValueError) and "do not fit into buffer" not in str(
+                    e
+                ):
+                    raise
+                if buffer_size >= _MAX_READER_BUFFER_SIZE:
+                    raise
+                buffer_size = min(buffer_size * 2, _MAX_READER_BUFFER_SIZE)
+                for f, offset in zip(files, offsets):
+                    f.seek(offset)
 
     def send_to_worker(self, chunk_index, chunk1, chunk2=None):
         worker_index = self.queue.get()

@@ -99,6 +99,57 @@ def test_no_read_only_comment_fasta_input(run, cores):
     run(["--cores", str(cores)], "empty.fasta", "onlycomment.fasta")
 
 
+@pytest.mark.parametrize("cores", [1, 2])
+def test_record_longer_than_buffer(tmp_path, cores):
+    """Long reads must not raise OverflowError when they exceed the buffer (issue #783)"""
+    sequence = "A" * 700
+    path = tmp_path / "long.fastq"
+    path.write_text(f"@r1\n{sequence}\n+\n{'I' * 700}\n")
+    output = tmp_path / "out.fastq"
+    main(
+        [
+            "--cores",
+            str(cores),
+            "--buffer-size",
+            "512",
+            "-a",
+            "TTAGACATATCTCCGTCG",
+            "-o",
+            str(output),
+            str(path),
+        ]
+    )
+    assert output.read_text() == path.read_text()
+
+
+@pytest.mark.parametrize("cores", [1, 2])
+def test_paired_records_longer_than_buffer(tmp_path, cores):
+    """Long paired-end reads must not raise OverflowError when they exceed the buffer"""
+    sequence = "A" * 700
+    for name in ("r1.fastq", "r2.fastq"):
+        (tmp_path / name).write_text(f"@r1\n{sequence}\n+\n{'I' * 700}\n")
+    out1 = tmp_path / "out1.fastq"
+    out2 = tmp_path / "out2.fastq"
+    main(
+        [
+            "--cores",
+            str(cores),
+            "--buffer-size",
+            "512",
+            "-a",
+            "TTAGACATATCTCCGTCG",
+            "-o",
+            str(out1),
+            "-p",
+            str(out2),
+            str(tmp_path / "r1.fastq"),
+            str(tmp_path / "r2.fastq"),
+        ]
+    )
+    assert out1.read_text() == (tmp_path / "r1.fastq").read_text()
+    assert out2.read_text() == (tmp_path / "r2.fastq").read_text()
+
+
 def test_newlines(run):
     """DOS/Windows newlines"""
     run("-e 0.12 -a TTAGACATATCTCCGTCG", "dos.fastq", "dos.fastq")
